@@ -194,3 +194,118 @@ def test_heritage_skill_training_flow(client):
         "values": {"师傅姓名": "李秀兰", "徒弟姓名": "学徒A", "传授技艺": "苏绣", "学习周期": "3年"}
     })
     assert t_resp.json()["ok"] is True
+
+# ---- 年度保护核验包 API ----
+
+def _seed_year_2026(client):
+    def post(module, values):
+        return client.post(f"/api/{module}", json={"values": values}).json()["entry"]
+
+    def act(module, eid, action):
+        return client.post(f"/api/{module}/{eid}/actions", json={"action": action}).json()
+
+    s1 = post("survey", {"调查地点": "苏州", "调查对象": "古绣品", "发现内容": "病害开裂",
+                         "调查日期": "2026-03-01", "登记编号": "SURV-0001"})
+    act("survey", s1["id"], "提交报告")
+    s2 = post("survey", {"调查地点": "苏州", "调查对象": "古绣品", "发现内容": "虫蛀复检",
+                         "调查日期": "2026-03-02", "登记编号": "SURV-0002"})
+    act("survey", s2["id"], "提交报告")
+    r = post("restoration", {"修复对象": "古绣品", "病害描述": "虫蛀", "修复方案": "加固",
+                             "施工日期": "2026-05-01", "登记编号": "REST-0001"})
+    act("restoration", r["id"], "启动修复")
+    ar = post("annual_report", {"报告年度": "2026", "完成事项": "修复古绣品、整理档案",
+                                "资金使用": "12万", "登记编号": "ANNU-0001"})
+    act("annual_report", ar["id"], "提交年报")
+
+
+def test_verification_package_crud_and_export(client):
+    _seed_year_2026(client)
+    created = client.post("/api/verification-packages", json={
+        "report_year": "2026", "idempotency_key": "k1"
+    })
+    assert created.status_code == 200
+    pkg = created.json()["package"]
+    assert pkg["material_count"] > 0
+    assert pkg["completed_count"] == 1
+    assert pkg["payload"]["completed_items"][0]["supporting_surveys"] == ["SURV-0001", "SURV-0002"]
+
+    listed = client.get("/api/verification-packages?report_year=2026")
+    assert listed.status_code == 200
+    assert listed.json()[0]["package_no"] == pkg["package_no"]
+
+    exported = client.get(f"/api/verification-packages/{pkg['package_no']}/export")
+    assert exported.status_code == 200
+    assert "text/csv" in exported.headers.get("content-type", "")
+    assert pkg["package_no"] in exported.text
+
+    detail = client.get(f"/api/verification-packages/{pkg['package_no']}")
+    assert detail.status_code == 200
+    assert detail.json()["status"] in ("已生成", "已下载")
+
+
+def test_download_only_cannot_finalize_via_api(client):
+    _seed_year_2026(client)
+    no = client.post("/api/verification-packages", json={"report_year": "2026"}).json()["package"]["package_no"]
+    client.get(f"/api/verification-packages/{no}/export")
+
+    entry = client.post("/api/audit", json={"values": {
+        "评审项目": "古绣品", "评审专家": "王专家", "评审结论": "通过", "核验包编号": no,
+    }}).json()["entry"]
+    result = client.post(f"/api/audit/{entry['id']}/actions", json={"action": "提交评审"}).json()
+    assert result["ok"] is False
+    assert "尚未通过材料核验" in result["message"]
+
+
+def test_verify_then_finalize_consumes_package(client):
+    _seed_year_2026(client)
+    no = client.post("/api/verification-packages", json={"report_year": "2026"}).json()["package"]["package_no"]
+    verified = client.post(f"/api/verification-packages/{no}/verify", json={"reviewer": "材料员"})
+    assert verified.status_code == 200
+    assert verified.json()["ok"] is True
+
+    entry = client.post("/api/audit", json={"values": {
+        "评审项目": "古绣品", "评审专家": "王专家", "评审结论": "通过", "核验包编号": no,
+    }}).json()["entry"]
+    result = client.post(f"/api/audit/{entry['id']}/actions", json={"action": "提交评审"}).json()
+    assert result["ok"] is True
+    detail = client.get(f"/api/verification-packages/{no}").json()
+    assert detail["status"] == "已消费"
+    assert detail["consumed_material_ids"]
+
+
+def test_changed_material_invalidates_package_via_api(client, monkeypatch):
+    _seed_year_2026(client)
+    no = client.post("/api/verification-packages", json={"report_year": "2026"}).json()["package"]["package_no"]
+
+    # 核验包已生成，调查员在下载期间更正了其中一份调查记录的发现内容。
+    # 走业务写事务，和真实更正一样只在 store 内改记录。
+    from app.store import store
+    with store.edit("survey"):
+        record = next(row for row in store.rows("survey") if row.get("登记编号") == "SURV-0001")
+        record["发现内容"] = "更正后的复查结论"
+
+    detail = client.get(f"/api/verification-packages/{no}").json()
+    assert detail["status"] == "已失效"
+    assert "SURV-0001" in detail["invalidation_note"]
+    # 失效说明可查，但材料清单保持冻结、不会被替换
+    assert len(detail["payload"]["materials"]) == detail["material_count"]
+
+
+def test_retry_download_after_invalidation_returns_same_scope(client):
+    _seed_year_2026(client)
+    created = client.post("/api/verification-packages", json={
+        "report_year": "2026", "idempotency_key": "retry-1"
+    }).json()["package"]
+    first_export = client.get(f"/api/verification-packages/{created['package_no']}/export").text
+
+    from app.store import store
+    with store.edit("survey"):
+        record = next(row for row in store.rows("survey") if row.get("登记编号") == "SURV-0001")
+        record["发现内容"] = "更正后的复查结论"
+
+    retry_export = client.get(f"/api/verification-packages/{created['package_no']}/export").text
+    assert created["package_no"] in retry_export
+    assert "失效说明" in retry_export
+    # 重试拿到的是同一批冻结材料编号，不会混入替换后的半份材料
+    for record in ("SURV-0001", "SURV-0002", "REST-0001"):
+        assert record in first_export and record in retry_export
